@@ -2,8 +2,7 @@ import "dotenv/config";
 import mongoose from "mongoose";
 import User from "../models/UserModel.js";
 
-const MONGODB_URI =
-  process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/academy";
+const MONGODB_URI = process.env.MONGODB_URI || "mongodb://127.0.0.1:27017/academy";
 
 async function main() {
   console.log("Connecting to", MONGODB_URI);
@@ -12,8 +11,7 @@ async function main() {
     useUnifiedTopology: true,
   });
 
-  const dryRun =
-    process.argv.includes("--dry-run") || process.argv.includes("-d");
+  const dryRun = process.argv.includes("--dry-run") || process.argv.includes("-d");
 
   // Find users where instructorDetails is an array
   const query = { instructorDetails: { $type: "array" } };

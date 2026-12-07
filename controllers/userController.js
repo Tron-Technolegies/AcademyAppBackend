@@ -23,21 +23,15 @@ export const addUserDetails = async (req, res) => {
 export const getUserInfo = async (req, res) => {
   const user = await User.findById(req.user.userId)
     .populate(["saved", "history"])
-    .select("-password");
+    .select("-password -otp -faceEmbeddings -faceVerificationHistory");
+
   if (!user) throw new NotFoundError("user not found");
+
   res.status(200).json({ user });
 };
 
 export const updateUserDetails = async (req, res) => {
-  const {
-    firstName,
-    lastName,
-    email,
-    phoneNumber,
-    gender,
-    dateOfBirth,
-    address,
-  } = req.body;
+  const { firstName, lastName, email, phoneNumber, gender, dateOfBirth, address } = req.body;
 
   const user = await User.findById(req.user.userId);
   if (!user) throw new NotFoundError("user not found");
@@ -66,9 +60,7 @@ export const updateProfilePic = async (req, res) => {
     user.profilePicUrl = response.secure_url; //storing the new url from cloudinary into the users data base
     user.profilePicPublicId = response.public_id; //storing the new public id from cloudinary into the user database
     await user.save();
-    res
-      .status(200)
-      .json({ message: "successfully updated", url: user.profilePicUrl });
+    res.status(200).json({ message: "successfully updated", url: user.profilePicUrl });
   } else throw new BadRequestError("no files found");
 };
 
@@ -180,7 +172,9 @@ export const getAllUser = async (req, res) => {
       { phoneNumber: { $regex: search, $options: "i" } },
     ];
   }
-  const students = await User.find(query).select("-password");
+  const students = await User.find(query).select(
+    "-password -otp -faceEmbeddings -faceVerificationHistory",
+  );
   if (!students) throw new NotFoundError("students not found");
   res.status(200).json(students);
 };
@@ -191,8 +185,6 @@ export const deleteUser = async (req, res) => {
     if (!user) throw new NotFoundError("No user found");
     res.status(200).json({ message: "successfully deleted " });
   } catch (error) {
-    res
-      .status(error.statusCode || 500)
-      .json({ error: error.message || error.msg });
+    res.status(error.statusCode || 500).json({ error: error.message || error.msg });
   }
 };

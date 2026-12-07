@@ -67,11 +67,7 @@ app.use(
     allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
   }),
 );
-app.post(
-  "/api/v1/payments/webhook",
-  express.raw({ type: "application/json" }),
-  stripeWebHook,
-);
+app.post("/api/v1/payments/webhook", express.raw({ type: "application/json" }), stripeWebHook);
 app.use(bodyParser.json({ limit: "1mb" }));
 app.use(bodyParser.urlencoded({ extended: true }));
 app.use(express.json());
@@ -79,7 +75,15 @@ app.use(cookieParser());
 app.use(express.static(path.resolve(_dirname, "./public")));
 app.use(morgan("tiny"));
 
-app.options("*", cors());
+app.options(
+  "*",
+  cors({
+    origin: allowedOrigins,
+    credentials: true,
+    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+  }),
+);
 app.get("/", (req, res) => {
   res.sendFile("index.html");
 });

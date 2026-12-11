@@ -74,7 +74,9 @@ export const loginUser = async (req, res) => {
   const thirtyDays = 1000 * 60 * 60 * 24 * 30;
 
   res.cookie("token", token, {
-    ...cookieOptions,
+    httpOnly: true,
+    secure: true,
+    sameSite: "none",
     expires: new Date(Date.now() + thirtyDays),
   });
 

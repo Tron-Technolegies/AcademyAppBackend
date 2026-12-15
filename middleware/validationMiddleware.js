@@ -10,7 +10,7 @@ const withValidationErrors = (validateValues) => {
       const errors = validationResult(req);
       if (!errors.isEmpty()) {
         const errorMessages = errors.array().map((error) => error.msg);
-        throw new BadRequestError(errorMessages);
+        throw new BadRequestError(errorMessages.join(", "));
       }
       next();
     },
@@ -138,9 +138,7 @@ export const validateInstructorInput = withValidationErrors([
       }
     }),
 
-  body("gender")
-    .isIn(["male", "female"])
-    .withMessage("Gender must be one of: male, female"),
+  body("gender").isIn(["male", "female"]).withMessage("Gender must be one of: male, female"),
 
   body("designation").notEmpty().withMessage("Designation is required"),
 ]);
@@ -172,9 +170,7 @@ export const validateUpdateInstructorInput = withValidationErrors([
       }
     }),
 
-  body("gender")
-    .isIn(["male", "female"])
-    .withMessage("Gender must be one of: male, female"),
+  body("gender").isIn(["male", "female"]).withMessage("Gender must be one of: male, female"),
 
   body("designation").trim().notEmpty().withMessage("Designation is required"),
 ]);
@@ -196,28 +192,24 @@ export const validateVideoInput = withValidationErrors([
 ]);
 
 export const validateSubCommunityInput = withValidationErrors([
-  body("subCommunityName")
-    .notEmpty()
-    .withMessage(" sub community is not found"),
-  body("relatedCommunity")
-    .notEmpty()
-    .withMessage(" related community is not found"),
+  body("subCommunityName").notEmpty().withMessage(" sub community is not found"),
+  body("relatedCommunity").notEmpty().withMessage(" related community is not found"),
 ]);
 
 export const validateClassInput = withValidationErrors([
   body("className").notEmpty().withMessage("class is not found"),
-  body("date").notEmpty().withMessage("date is required"),
+  body("date")
+    .notEmpty()
+    .withMessage("date is required")
+    .matches(/^(\d{1,2}\/\d{1,2}\/\d{4}|\d{4}-\d{1,2}-\d{1,2}.*)$/)
+    .withMessage("date must be DD/MM/YYYY"),
   body("time").notEmpty().withMessage("time is required"),
   body("instructor").notEmpty().withMessage("instructor is required"),
   body("course").notEmpty().withMessage("course is required "),
 ]);
 
 export const validateSaveVideoInput = withValidationErrors([
-  body("id")
-    .notEmpty()
-    .withMessage("id is not required")
-    .isMongoId()
-    .withMessage("invalid id"),
+  body("id").notEmpty().withMessage("id is not required").isMongoId().withMessage("invalid id"),
 ]);
 
 export const validateForgotPasswordInput = withValidationErrors([
@@ -225,17 +217,20 @@ export const validateForgotPasswordInput = withValidationErrors([
 ]);
 
 export const validateResetPasswordInput = withValidationErrors([
-  body("password").notEmpty().withMessage("password is required"),
-  body("confirmPassword")
-    .notEmpty()
-    .withMessage("confirm password is required"),
+  body("password")
+    .optional({ values: "falsy" })
+    .isLength({ min: 8 })
+    .withMessage("Password must be at least 8 characters"),
+  body("confirmPassword").notEmpty().withMessage("confirm password is required"),
 ]);
 
 export const validateUpdatePasswordInput = withValidationErrors([
-  body("currentPassword")
+  body("currentPassword").notEmpty().withMessage("current password is required"),
+  body("newPassword")
     .notEmpty()
-    .withMessage("current password is required"),
-  body("newPassword").notEmpty().withMessage("new password is required"),
+    .withMessage("new password is required")
+    .isLength({ min: 8 })
+    .withMessage("new password must be at least 8 characters long"),
 ]);
 
 export const validateAddMessageInput = withValidationErrors([
@@ -278,17 +273,17 @@ export const validateCourseProgressInput = withValidationErrors([
 ]);
 
 export const validateManagePlanInput = withValidationErrors([
-  body("planType").notEmpty().withMessage("plan type is required"),
+  body("planType")
+    .notEmpty()
+    .withMessage("plan type is required")
+    .isIn(["free-trial", "free-user"])
+    .withMessage("invalid plan type"),
 ]);
 
 export const validateChatRoomInput = withValidationErrors([
   body("chatRoomName").notEmpty().withMessage("chat room name is required"),
-  body("relatedCommunity")
-    .notEmpty()
-    .withMessage("Related community is required"),
-  body("relatedSubCommunity")
-    .notEmpty()
-    .withMessage("related sub-community is required"),
+  body("relatedCommunity").notEmpty().withMessage("Related community is required"),
+  body("relatedSubCommunity").notEmpty().withMessage("related sub-community is required"),
 ]);
 
 export const validateQuizInput = withValidationErrors([

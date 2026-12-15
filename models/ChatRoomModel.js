@@ -26,7 +26,7 @@ const ChatRoomSchema = new Schema(
       },
     ],
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 const ChatRoom = model("ChatRoom", ChatRoomSchema);

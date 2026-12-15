@@ -1,9 +1,14 @@
 import { NotFoundError } from "../errors/customErrors.js";
 import Plan from "../models/SubscriptionPlanModel.js";
 
+const parseFeatures = (features) =>
+  (Array.isArray(features) ? features : String(features ?? "").split(","))
+    .map((f) => String(f).trim())
+    .filter(Boolean);
+
 export const addPlan = async (req, res) => {
   const { planName, price, features } = req.body;
-  const featuresArray = features.split(",");
+  const featuresArray = parseFeatures(features);
   const newPlan = new Plan({
     planName: planName,
     price: price,
@@ -26,7 +31,7 @@ export const updatePlan = async (req, res) => {
   if (!plan) throw new NotFoundError("plan not found");
   plan.planName = planName;
   plan.price = price;
-  plan.features = features.split(",");
+  plan.features = parseFeatures(features);
   await plan.save();
   res.status(200).json({ message: "plan is updated" });
 };

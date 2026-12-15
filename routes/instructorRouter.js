@@ -12,19 +12,14 @@ import {
   getSingleInstructor,
   updateInstructor,
 } from "../controllers/instructorController.js";
-import { isAdmin } from "../middleware/authenticationMiddleware.js";
+import { isAdmin, isInstructorOrAdmin } from "../middleware/authenticationMiddleware.js";
 
 const router = Router();
 router.post("/addInstructor", validateInstructorInput, isAdmin, addInstructor);
 router.get("/getInstructor", getAllInstructor);
-router.patch(
-  "/updateInstructor/:id",
-  validateUpdateInstructorInput,
-  isAdmin,
-  updateInstructor,
-);
+router.patch("/updateInstructor/:id", validateUpdateInstructorInput, isAdmin, updateInstructor);
 router.get("/getInstructor/:id", getSingleInstructor);
-router.delete("/deleteInstructor/:id", deleteInstructor);
-router.get("/getAllEnrolled", getAllEnrolledStudents);
-router.get("/getCoursesByInstructor", getAllCoursesByInstructor);
+router.delete("/deleteInstructor/:id", isAdmin, deleteInstructor);
+router.get("/getAllEnrolled", isInstructorOrAdmin, getAllEnrolledStudents);
+router.get("/getCoursesByInstructor", isInstructorOrAdmin, getAllCoursesByInstructor);
 export default router;

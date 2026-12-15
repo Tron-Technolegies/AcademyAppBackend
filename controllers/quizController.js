@@ -1,16 +1,43 @@
-import { NotFoundError } from "../errors/customErrors.js";
+import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 import Quiz from "../models/QuizModel.js";
 import QuizResult from "../models/QuizResultModel.js";
 
+const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
+// Each question counts ONCE, even if the same questionId is sent many times.
+const countCorrect = (quiz, userAnswers) => {
+  if (!Array.isArray(userAnswers)) throw new BadRequestError("userAnswers must be an array");
+
+  const answerByQuestion = new Map(userAnswers.map((a) => [String(a?.questionId), a?.answer]));
+  let correct = 0;
+  for (const question of quiz.questions) {
+    if (
+      answerByQuestion.has(question._id.toString()) &&
+      question.answer === answerByQuestion.get(question._id.toString())
+    ) {
+      correct++;
+    }
+  }
+  return correct;
+};
+
+// Students must not receive `questions[].answer`.
+// (Set EXPOSE_QUIZ_ANSWERS=true in .env if the Flutter app really needs them client-side.)
+const withoutAnswers = (quizOrQuizzes, role) => {
+  if (role === "admin" || role === "teacher" || process.env.EXPOSE_QUIZ_ANSWERS === "true")
+    return quizOrQuizzes;
+  const strip = (quiz) => {
+    const obj = typeof quiz?.toObject === "function" ? quiz.toObject() : { ...quiz };
+    if (Array.isArray(obj.questions)) {
+      obj.questions = obj.questions.map(({ answer, ...rest }) => rest);
+    }
+    return obj;
+  };
+  return Array.isArray(quizOrQuizzes) ? quizOrQuizzes.map(strip) : strip(quizOrQuizzes);
+};
+
 export const addQuiz = async (req, res) => {
-  const {
-    name,
-    time,
-    courseCategory,
-    relatedCourse,
-    relatedModule,
-    questions,
-  } = req.body;
+  const { name, time, courseCategory, relatedCourse, relatedModule, questions } = req.body;
 
   const newQuiz = new Quiz({
     name,
@@ -27,24 +54,16 @@ export const addQuiz = async (req, res) => {
 
 export const getAllQuiz = async (req, res) => {
   const { search = "" } = req.query;
-  const filter = search ? { name: { $regex: search, $options: "i" } } : {};
+  const filter = search ? { name: { $regex: escapeRegex(search), $options: "i" } } : {};
   const quiz = await Quiz.find(filter)
     .populate("relatedCourse", "courseName")
     .populate("relatedModule", "moduleName")
     .populate("courseCategory", "categoryName");
-  if (!quiz) throw new NotFoundError("Quiz not found");
-  res.status(200).json(quiz);
+  res.status(200).json(withoutAnswers(quiz, req.user.role));
 };
 
 export const updateQuiz = async (req, res) => {
-  const {
-    name,
-    time,
-    courseCategory,
-    relatedCourse,
-    relatedModule,
-    questions,
-  } = req.body;
+  const { name, time, courseCategory, relatedCourse, relatedModule, questions } = req.body;
   const { id } = req.params;
   const quiz = await Quiz.findById(id);
   if (!quiz) throw new NotFoundError("Quiz not found");
@@ -67,7 +86,7 @@ export const getSingleQuiz = async (req, res) => {
     .populate("relatedModule")
     .populate("courseCategory");
   if (!quiz) throw new NotFoundError("quizzes not found");
-  res.status(200).json(quiz);
+  res.status(200).json(withoutAnswers(quiz, req.user.role));
 };
 
 export const deleteQuiz = async (req, res) => {
@@ -80,15 +99,13 @@ export const deleteQuiz = async (req, res) => {
 export const getQuizByCourse = async (req, res) => {
   const { courseId } = req.query;
   const quizzes = await Quiz.find({ relatedCourse: courseId });
-  if (!quizzes) throw new NotFoundError("quiz not found");
-  res.status(200).json(quizzes);
+  res.status(200).json(withoutAnswers(quizzes, req.user.role));
 };
 
 export const getQuizByModule = async (req, res) => {
   const { moduleId } = req.query;
   const quizzes = await Quiz.find({ relatedModule: moduleId });
-  if (!quizzes) throw new NotFoundError("quiz not found");
-  res.status(200).json(quizzes);
+  res.status(200).json(withoutAnswers(quizzes, req.user.role));
 };
 
 export const calculateQuizScore = async (req, res) => {
@@ -98,19 +115,9 @@ export const calculateQuizScore = async (req, res) => {
   const quiz = await Quiz.findById(id);
   if (!quiz) throw new NotFoundError("Quiz not found");
 
-  let correctAnswers = 0;
-
-  userAnswers.forEach(({ questionId, answer }) => {
-    const question = quiz.questions.find(
-      (q) => q._id.toString() === questionId
-    );
-    if (question && question.answer === answer) {
-      correctAnswers++;
-    }
-  });
-
+  const correctAnswers = countCorrect(quiz, userAnswers);
   const totalQuestions = quiz.questions.length;
-  const scorePercentage = (correctAnswers / totalQuestions) * 100;
+  const scorePercentage = totalQuestions > 0 ? (correctAnswers / totalQuestions) * 100 : 0;
 
   res.status(200).json({ correctAnswers, totalQuestions, scorePercentage });
 };
@@ -119,45 +126,37 @@ export const submitQuizResult = async (req, res) => {
   const { quizId, userAnswers, timeTaken } = req.body;
   const userId = req.user.userId;
 
+  const ALREADY_SUBMITTED = "You have already submitted this quiz. Only one attempt is allowed.";
+
   // Check if user already attempted this quiz
-  const alreadySubmitted = await QuizResult.findOne({
-    user: userId,
-    quiz: quizId,
-  });
+  const alreadySubmitted = await QuizResult.findOne({ user: userId, quiz: quizId });
   if (alreadySubmitted) {
-    return res.status(400).json({
-      message:
-        "You have already submitted this quiz. Only one attempt is allowed.",
-    });
+    return res.status(400).json({ message: ALREADY_SUBMITTED });
   }
 
   // Fetch quiz with correct answers
   const quiz = await Quiz.findById(quizId);
   if (!quiz) throw new NotFoundError("Quiz not found");
 
-  let correctAnswers = 0;
+  const correctAnswers = countCorrect(quiz, userAnswers);
   const totalQuestions = quiz.questions.length;
+  const safeTime = Math.max(Number(timeTaken) || 0, 0);
 
-  // Compare answers
-  userAnswers.forEach(({ questionId, answer }) => {
-    const question = quiz.questions.find(
-      (q) => q._id.toString() === questionId
-    );
-    if (question && question.answer === answer) {
-      correctAnswers++;
-    }
-  });
-
-  // Save the quiz result
   const newQuizResult = new QuizResult({
     user: userId,
     quiz: quizId,
     score: correctAnswers,
     totalQuestions,
-    timeTaken,
+    timeTaken: safeTime,
   });
 
-  await newQuizResult.save();
+  try {
+    await newQuizResult.save();
+  } catch (error) {
+    // two requests at the same instant: the unique index (user + quiz) rejects the 2nd one
+    if (error.code === 11000) return res.status(400).json({ message: ALREADY_SUBMITTED });
+    throw error;
+  }
 
   res.status(201).json({
     message: "Quiz submitted successfully",
@@ -177,10 +176,8 @@ export const calculateCourseScore = async (req, res) => {
     throw new NotFoundError("No quizzes found for this course");
   }
 
-  // Get all quiz IDs from the course's quizzes
   const quizIds = quizzes.map((q) => q._id);
 
-  // Find all quiz results of this user for those quizzes
   const quizResults = await QuizResult.find({
     user: userId,
     quiz: { $in: quizIds },
@@ -189,17 +186,13 @@ export const calculateCourseScore = async (req, res) => {
   let totalCorrectAnswers = 0;
   let totalQuestionsAttempted = 0;
 
-  // Sum up correct answers and total questions attempted for all quizzes
   quizResults.forEach((result) => {
     totalCorrectAnswers += result.score;
     totalQuestionsAttempted += result.totalQuestions;
   });
 
-  // Calculate overall percentage score for the course
   const overallScorePercentage =
-    totalQuestionsAttempted > 0
-      ? (totalCorrectAnswers / totalQuestionsAttempted) * 100
-      : 0;
+    totalQuestionsAttempted > 0 ? (totalCorrectAnswers / totalQuestionsAttempted) * 100 : 0;
 
   res.status(200).json({
     courseId,
@@ -229,15 +222,14 @@ export const getCourseLeaderboard = async (req, res) => {
 
   // Step 1: Find all quizzes for the course
   const quizzes = await Quiz.find({ relatedCourse: courseId });
-  if (!quizzes.length)
-    throw new NotFoundError("No quizzes found for this course");
+  if (!quizzes.length) throw new NotFoundError("No quizzes found for this course");
 
   const quizIds = quizzes.map((quiz) => quiz._id);
 
   // Step 2: Get all results for those quizzes
   const results = await QuizResult.find({ quiz: { $in: quizIds } }).populate(
     "user",
-    "firstName lastName profilePicUrl"
+    "firstName lastName profilePicUrl",
   );
 
   if (!results.length) {
@@ -247,6 +239,7 @@ export const getCourseLeaderboard = async (req, res) => {
   // Step 3: Aggregate scores and timeTaken by user
   const userScores = {};
   results.forEach((result) => {
+    if (!result.user) return; // deleted user => populate() gives null
     const userId = result.user._id.toString();
     if (!userScores[userId]) {
       userScores[userId] = {
@@ -259,17 +252,15 @@ export const getCourseLeaderboard = async (req, res) => {
     }
     userScores[userId].totalScore += result.score;
     userScores[userId].totalQuestions += result.totalQuestions;
-    userScores[userId].totalTimeTaken += result.timeTaken;
+    userScores[userId].totalTimeTaken += result.timeTaken || 0;
     userScores[userId].attempts += 1;
   });
 
   // Step 4: Calculate weighted score and prepare leaderboard array
   let leaderboard = Object.values(userScores).map((entry) => {
-    const accuracy =
-      entry.totalQuestions > 0 ? entry.totalScore / entry.totalQuestions : 0;
+    const accuracy = entry.totalQuestions > 0 ? entry.totalScore / entry.totalQuestions : 0;
     const weightedScore = accuracy * Math.log(entry.totalQuestions + 1);
-    const avgTimeTaken =
-      entry.attempts > 0 ? entry.totalTimeTaken / entry.attempts : 0;
+    const avgTimeTaken = entry.attempts > 0 ? entry.totalTimeTaken / entry.attempts : 0;
 
     return {
       user: entry.user,
@@ -305,8 +296,7 @@ export const getQuizzesByModuleStatus = async (req, res) => {
   const userId = req.user.userId;
   const { moduleId } = req.query;
 
-  if (!moduleId)
-    return res.status(400).json({ message: "moduleId is required" });
+  if (!moduleId) return res.status(400).json({ message: "moduleId is required" });
 
   // Fetch all quizzes for the given module
   const allQuizzes = await Quiz.find({ relatedModule: moduleId })
@@ -323,126 +313,34 @@ export const getQuizzesByModuleStatus = async (req, res) => {
   });
 
   // Filter out quiz results with no quiz (null due to mismatch in match)
-  const filteredResults = completedResults.filter(
-    (result) => result.quiz !== null
-  );
+  const filteredResults = completedResults.filter((result) => result.quiz !== null);
 
-  // Extract quiz IDs from completed results
-  const completedQuizIds = filteredResults.map((result) =>
-    result.quiz._id.toString()
-  );
+  const completedQuizIds = filteredResults.map((result) => result.quiz._id.toString());
 
-  // Separate completed and uncompleted quizzes
-  const completedQuizzes = filteredResults.map((result) => {
-    return {
-      quiz: result.quiz,
-      score: result.score,
-      totalQuestions: result.totalQuestions,
-      timeTaken: result.timeTaken,
-      resultId: result._id,
-    };
-  });
+  const completedQuizzes = filteredResults.map((result) => ({
+    quiz: result.quiz,
+    score: result.score,
+    totalQuestions: result.totalQuestions,
+    timeTaken: result.timeTaken,
+    resultId: result._id,
+  }));
 
   const incompleteQuizzes = allQuizzes.filter(
-    (quiz) => !completedQuizIds.includes(quiz._id.toString())
+    (quiz) => !completedQuizIds.includes(quiz._id.toString()),
   );
 
   res.status(200).json({
-    completedQuizzes,
-    incompleteQuizzes,
+    completedQuizzes: completedQuizzes.map((item) => ({
+      ...item,
+      quiz: withoutAnswers(item.quiz, req.user.role),
+    })),
+    incompleteQuizzes: withoutAnswers(incompleteQuizzes, req.user.role),
   });
 };
 
-// export const getLeaderboard = async (req, res) => {
-//   // Step 1: Fetch all quizzes
-//   const quizzes = await Quiz.find({});
-//   if (!quizzes) return res.status(404).json({ message: "No quizzes found" });
-
-//   const quizIds = quizzes.map((quiz) => quiz._id);
-
-//   // Step 2: Get all quiz results, populate user data including profilePicUrl
-//   const results = await QuizResult.find({ quiz: { $in: quizIds } }).populate(
-//     "user",
-//     "firstName lastName profilePicUrl"
-//   );
-
-//   if (!results)
-//     return res.status(404).json({ message: "No quiz results found" });
-
-//   // Step 3: Aggregate scores, questions, and time by user
-//   const userScores = {};
-//   results.forEach((result) => {
-//     const userId = result.user._id.toString();
-//     if (!userScores[userId]) {
-//       userScores[userId] = {
-//         user: result.user,
-//         totalScore: 0,
-//         totalQuestions: 0,
-//         totalTimeTaken: 0,
-//         attempts: 0,
-//       };
-//     }
-//     userScores[userId].totalScore += result.score;
-//     userScores[userId].totalQuestions += result.totalQuestions;
-//     userScores[userId].totalTimeTaken += result.timeTaken || 0;
-//     userScores[userId].attempts += 1;
-//   });
-
-//   // Step 4: Prepare leaderboard array
-//   const leaderboard = Object.values(userScores).map((entry) => {
-//     const accuracy =
-//       entry.totalQuestions > 0 ? entry.totalScore / entry.totalQuestions : 0;
-//     const weightedScore = accuracy * Math.log(entry.totalQuestions + 1);
-//     const averageTime =
-//       entry.attempts > 0 ? entry.totalTimeTaken / entry.attempts : 0;
-
-//     return {
-//       user: entry.user,
-//       score: entry.totalScore,
-//       total: entry.totalQuestions,
-//       weightedScore,
-//       accuracy: (accuracy * 100).toFixed(2),
-//       averageTime: averageTime.toFixed(2),
-//     };
-//   });
-
-//   // Step 5: Sort by weighted score, then average time
-//   leaderboard.sort((a, b) => {
-//     if (b.weightedScore === a.weightedScore) {
-//       return a.averageTime - b.averageTime;
-//     }
-//     return b.weightedScore - a.weightedScore;
-//   });
-
-//   // Step 6: Assign ranks
-//   leaderboard.forEach((entry, index) => {
-//     entry.rank = index + 1;
-//   });
-
-//   // Step 7: Get top 3 users
-//   const top3 = leaderboard.slice(0, 3);
-
-//   // Step 8: Clean final leaderboard (omit weightedScore)
-//   const cleanLeaderboard = leaderboard.map(
-//     ({ weightedScore, ...rest }) => rest
-//   );
-
-//   res.status(200).json({ top3, leaderboard: cleanLeaderboard });
-// };
-
 export const getLeaderboard = async (req, res) => {
-  const quizzes = await Quiz.find({});
-  if (!quizzes.length)
-    return res.status(404).json({ message: "No quizzes found" });
-
-  const quizIds = quizzes.map((quiz) => quiz._id);
-
-  const results = await QuizResult.find({
-    quiz: { $in: quizIds },
-  }).populate("user", "firstName lastName profilePicUrl");
-
-  if (!results.length)
-    return res.status(404).json({ message: "No quiz results found" });
+  // An empty leaderboard is a normal state (nobody has taken a quiz yet), not a 404.
+  const results = await QuizResult.find({}).populate("user", "firstName lastName profilePicUrl");
 
   const now = new Date();
 
@@ -459,29 +357,14 @@ export const getLeaderboard = async (req, res) => {
   // Start of Month
   const monthStart = new Date(now.getFullYear(), now.getMonth(), 1);
 
-  const daily = generateScopedLeaderboard(
-    results.filter((r) => r.createdAt >= dayStart)
-  );
-  const weekly = generateScopedLeaderboard(
-    results.filter((r) => r.createdAt >= weekStart)
-  );
-  const monthly = generateScopedLeaderboard(
-    results.filter((r) => r.createdAt >= monthStart)
-  );
+  const daily = generateScopedLeaderboard(results.filter((r) => r.createdAt >= dayStart));
+  const weekly = generateScopedLeaderboard(results.filter((r) => r.createdAt >= weekStart));
+  const monthly = generateScopedLeaderboard(results.filter((r) => r.createdAt >= monthStart));
 
   res.status(200).json({
-    daily: {
-      top3: daily.slice(0, 3),
-      leaderboard: daily,
-    },
-    weekly: {
-      top3: weekly.slice(0, 3),
-      leaderboard: weekly,
-    },
-    monthly: {
-      top3: monthly.slice(0, 3),
-      leaderboard: monthly,
-    },
+    daily: { top3: daily.slice(0, 3), leaderboard: daily },
+    weekly: { top3: weekly.slice(0, 3), leaderboard: weekly },
+    monthly: { top3: monthly.slice(0, 3), leaderboard: monthly },
   });
 };
 
@@ -489,6 +372,7 @@ const generateScopedLeaderboard = (results) => {
   const userScores = {};
 
   results.forEach((result) => {
+    if (!result.user) return; // deleted users used to crash the whole leaderboard
     const userId = result.user._id.toString();
     if (!userScores[userId]) {
       userScores[userId] = {
@@ -506,11 +390,9 @@ const generateScopedLeaderboard = (results) => {
   });
 
   let leaderboard = Object.values(userScores).map((entry) => {
-    const accuracy =
-      entry.totalQuestions > 0 ? entry.totalScore / entry.totalQuestions : 0;
+    const accuracy = entry.totalQuestions > 0 ? entry.totalScore / entry.totalQuestions : 0;
     const weightedScore = accuracy * Math.log(entry.totalQuestions + 1);
-    const averageTime =
-      entry.attempts > 0 ? entry.totalTimeTaken / entry.attempts : 0;
+    const averageTime = entry.attempts > 0 ? entry.totalTimeTaken / entry.attempts : 0;
 
     return {
       user: entry.user,
@@ -519,21 +401,20 @@ const generateScopedLeaderboard = (results) => {
       accuracy: (accuracy * 100).toFixed(2),
       averageTime: averageTime.toFixed(2),
       weightedScore,
+      avgNumeric: averageTime, // numeric copy used only for sorting
     };
   });
 
+  // higher weighted score first; tie => shorter average time (numbers, not "12.50" strings)
   leaderboard.sort((a, b) => {
     if (b.weightedScore === a.weightedScore) {
-      return a.averageTime - b.averageTime;
+      return a.avgNumeric - b.avgNumeric;
     }
     return b.weightedScore - a.weightedScore;
   });
 
   return leaderboard.map((entry, index) => {
-    const { weightedScore, ...rest } = entry;
-    return {
-      ...rest,
-      rank: index + 1,
-    };
+    const { weightedScore, avgNumeric, ...rest } = entry;
+    return { ...rest, rank: index + 1 };
   });
 };

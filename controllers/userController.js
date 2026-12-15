@@ -3,11 +3,23 @@ import { formatImage } from "../middleware/multerMiddleware.js";
 import User from "../models/UserModel.js";
 import { v2 as cloudinary } from "cloudinary";
 import { comparePassword, hashPassword } from "../utils/bcrypt.js";
-import { response } from "express";
+const escapeRegex = (text) => String(text).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const parseDob = (value) => {
+  const m = String(value ?? "")
+    .trim()
+    .match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (!m) throw new BadRequestError("Invalid date of birth. Use DD/MM/YYYY");
+  const [, day, month, year] = m;
+  const date = new Date(Date.UTC(Number(year), Number(month) - 1, Number(day)));
+  if (date.getUTCMonth() !== Number(month) - 1 || date.getUTCDate() !== Number(day)) {
+    throw new BadRequestError("Invalid date of birth. Use DD/MM/YYYY");
+  }
+  return date;
+};
 
 export const addUserDetails = async (req, res) => {
   const { firstName, lastName, dateOfBirth, role, gender, address } = req.body;
-  const [day, month, year] = dateOfBirth.split("/");
+  user.dateOfBirth = parseDob(dateOfBirth);
   const user = await User.findById(req.user.userId);
   if (!user) throw new NotFoundError("User not found");
   user.firstName = firstName;
@@ -65,10 +77,8 @@ export const updateProfilePic = async (req, res) => {
 };
 
 export const saveVideo = async (req, res) => {
-  const user = await User.findById(req.user.userId);
+  const user = await User.findByIdAndUpdate(req.user.userId, { $addToSet: { saved: req.body.id } });
   if (!user) throw new NotFoundError("user not found");
-  user.saved.push(req.body.id);
-  await user.save();
   res.status(200).json({ message: "successfully saved" });
 };
 
@@ -122,6 +132,8 @@ export const updatePassword = async (req, res) => {
   const user = await User.findById(req.user.userId);
   if (!user) throw new NotFoundError("user not found");
   const { currentPassword, newPassword } = req.body;
+  if (String(newPassword).length < 8)
+    throw new BadRequestError("new password must be at least 8 characters");
   const isMatch = await comparePassword(currentPassword, user.password);
 
   if (isMatch) {
@@ -148,8 +160,24 @@ export const getAllHistory = async (req, res) => {
 
 export const managePlan = async (req, res) => {
   const { planType } = req.body;
+
+  // SECURITY FIX: "subscriber" is only granted by a verified payment, never by this endpoint.
+  if (!["free-trial", "free-user"].includes(planType)) {
+    throw new BadRequestError("Invalid plan type");
+  }
+
   const user = await User.findById(req.user.userId);
   if (!user) throw new NotFoundError("No user found");
+
+  if (planType === "free-trial") {
+    if (user.freeTrialStart) throw new BadRequestError("Free trial has already been used");
+    if (user.subscriptionType === "subscriber")
+      throw new BadRequestError("You already have an active subscription");
+  }
+  if (planType === "free-user" && user.subscriptionType === "subscriber") {
+    throw new BadRequestError("Cannot downgrade an active paid subscription");
+  }
+
   user.subscriptionType = planType;
   if (planType === "free-trial") {
     const startDate = new Date();
@@ -165,11 +193,12 @@ export const getAllUser = async (req, res) => {
   const query = { role: "student" };
 
   if (search) {
+    const regex = escapeRegex(search);
     query.$or = [
-      { firstName: { $regex: search, $options: "i" } },
-      { lastName: { $regex: search, $options: "i" } },
-      { email: { $regex: search, $options: "i" } },
-      { phoneNumber: { $regex: search, $options: "i" } },
+      { firstName: { $regex: regex, $options: "i" } },
+      { lastName: { $regex: regex, $options: "i" } },
+      { email: { $regex: regex, $options: "i" } },
+      { phoneNumber: { $regex: regex, $options: "i" } },
     ];
   }
   const students = await User.find(query).select(

@@ -21,14 +21,15 @@ const paymentSchema = new Schema(
       default: "pending",
     },
     paymentMethod: String,
-    stripePaymentIntentId: String,
+    stripePaymentIntentId: { type: String, index: true },
+    subscriptionApplied: { type: Boolean, default: false },
     stripeChargeId: String,
     paymentGatewayResponse: Object,
     description: String,
     metadata: Object,
     paypalDetails: Object,
   },
-  { timestamps: true }
+  { timestamps: true },
 );
 
 const Payment = model("Payment", paymentSchema);

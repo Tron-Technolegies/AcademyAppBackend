@@ -1,239 +1,205 @@
 import express from "express";
 import http from "http";
+import path from "path";
+import mongoose from "mongoose";
 import { Server } from "socket.io";
 import Message from "../models/MessageModel.js";
-import multer from "multer";
-import { v2 as cloudinary } from "cloudinary";
-import uploadToCloudinary from "../utils/cloudinaryUtils.js";
-import { formatChatImage } from "../middleware/multerMiddleware.js";
-import { Buffer } from "buffer";
 import ChatRoomRead from "../models/ChatRoomReadModel.js";
+import uploadToCloudinary from "../utils/cloudinaryUtils.js";
+import { verifyJWT } from "../utils/jwtUtils.js";
+import allowedOrigins from "../config/allowedOrigins.js";
 
-const storage = multer.memoryStorage();
-const upload = multer({
-  storage,
-  limits: {
-    fileSize: 10 * 1024 * 1024,
-  },
-});
+const MAX_FILE_BYTES = 10 * 1024 * 1024; // 10 MB
+const MAX_TEXT_LENGTH = 5000;
+const HISTORY_LIMIT = 500; // newest N messages are sent when a room is opened
 
-// Create Express app and HTTP server
+// Only these user fields are sent to other people in the room.
+const PUBLIC_USER_FIELDS = "firstName lastName profilePicUrl role";
+
+const isId = (value) => mongoose.isValidObjectId(value);
+
 const app = express();
 const server = http.createServer(app);
 
-// Configure Socket.IO server with CORS settings
 const io = new Server(server, {
-  cors: {
-    origin: "*", // Allow all origins (adjust for production)
-    methods: ["GET", "PUT", "POST", "PATCH"],
-  },
+  cors: { origin: allowedOrigins, credentials: true, methods: ["GET", "POST"] },
+  maxHttpBufferSize: MAX_FILE_BYTES + 1024 * 1024,
 });
+
+// ---------- authentication ----------
+// token from socket.handshake.auth.token, an Authorization header, or the `token` cookie.
+// valid token -> real user known; no token -> allowed unless SOCKET_REQUIRE_AUTH === "true"
+const readCookie = (header = "", name) => {
+  const part = header.split(";").find((c) => c.trim().startsWith(`${name}=`));
+  return part ? decodeURIComponent(part.split("=")[1].trim()) : null;
+};
+
+io.use((socket, next) => {
+  const { handshake } = socket;
+  const token =
+    handshake.auth?.token ||
+    handshake.headers.authorization?.split(" ")[1] ||
+    readCookie(handshake.headers.cookie, "token");
+
+  if (token) {
+    try {
+      socket.data.userId = String(verifyJWT(token).userId);
+    } catch {
+      return next(new Error("Invalid Authorization"));
+    }
+  } else if (process.env.SOCKET_REQUIRE_AUTH === "true") {
+    return next(new Error("Authentication required"));
+  }
+  next();
+});
+
+// the authenticated user wins over whatever the client claims
+const resolveUser = (socket, claimedUser) => {
+  const userId = socket.data.userId || claimedUser;
+  if (!isId(userId)) throw new Error("Invalid user");
+  return userId;
+};
+
+const safeName = (name = "file") =>
+  path
+    .basename(String(name))
+    .replace(/[^\w.\- ]/g, "_")
+    .slice(0, 120) || "file";
+
+const toBuffer = (raw) => {
+  const buffer = Buffer.from(raw);
+  if (!buffer.length) throw new Error("Empty file");
+  if (buffer.length > MAX_FILE_BYTES) throw new Error("File too large (max 10 MB)");
+  return buffer;
+};
 
 io.on("connection", (socket) => {
   console.log("a user connected: ", socket.id);
 
-  // socket.on("joinChatRoom", async (chatRoomId) => {
-  //   try {
-  //     socket.join(chatRoomId);
-  //     console.log(`User ${socket.id} joined chat room ${chatRoomId}`);
+  // wraps a handler so one bad payload can never crash the server
+  const on = (event, errorMessage, handler) => {
+    socket.on(event, async (data = {}, ...rest) => {
+      try {
+        await handler(data || {}, ...rest);
+      } catch (error) {
+        console.error(`Error in ${event}:`, error.message);
+        socket.emit("error", errorMessage);
+      }
+    });
+  };
 
-  //     const messages = await Message.find({ chatRoomId })
-  //       .populate("user")
-  //       .sort({ timeStamp: 1 });
+  // saves + broadcasts one message (shared by text / image / voice / file)
+  const publish = async (chatRoomId, fields, payloadExtra = {}) => {
+    const message = new Message({ chatRoomId, ...fields });
+    await message.save();
+    await message.populate("user", PUBLIC_USER_FIELDS);
 
-  //     socket.emit("previousMessages", messages);
-  //   } catch (error) {
-  //     console.error("Error joining chat room:", error);
-  //     socket.emit("error", "Failed to join chat room");
-  //   }
-  // });
-  socket.on("joinChatRoom", async ({ chatRoomId, userId }) => {
-    try {
-      socket.join(chatRoomId);
-      console.log(`User ${socket.id} joined chat room ${chatRoomId}`);
+    io.to(String(chatRoomId)).emit("receiveMessage", {
+      _id: message._id,
+      user: message.user,
+      type: fields.type,
+      timestamp: message.createdAt,
+      ...payloadExtra,
+    });
+  };
 
-      const messages = await Message.find({ chatRoomId })
-        .populate("user")
-        .sort({ createdAt: 1, _id: 1 });
+  on("joinChatRoom", "Failed to join chat room", async ({ chatRoomId, userId }) => {
+    if (!isId(chatRoomId)) throw new Error("Invalid chatRoomId");
+    socket.join(String(chatRoomId));
 
-      const readRecord = userId
-        ? await ChatRoomRead.findOne({ userId, chatRoomId })
-        : null;
+    const latest = await Message.find({ chatRoomId })
+      .populate("user", PUBLIC_USER_FIELDS)
+      .sort({ createdAt: -1, _id: -1 })
+      .limit(HISTORY_LIMIT);
+    const messages = latest.reverse(); // oldest -> newest like before
 
-      socket.emit("previousMessages", {
-        messages,
-        lastReadMessageId: readRecord?.lastReadMessageId?.toString() || null,
-      });
-    } catch (error) {
-      console.error("Error joining chat room:", error);
-      socket.emit("error", "Failed to join chat room");
-    }
+    const readerId = socket.data.userId || userId;
+    const readRecord = isId(readerId)
+      ? await ChatRoomRead.findOne({ userId: readerId, chatRoomId })
+      : null;
+
+    socket.emit("previousMessages", {
+      messages,
+      lastReadMessageId: readRecord?.lastReadMessageId?.toString() || null,
+    });
   });
 
-  // Lightweight join for rooms NOT currently open — just so this socket
-  // receives receiveMessage broadcasts for badge purposes, without the
-  // cost of fetching full message history.
-
   socket.on("subscribeRooms", (chatRoomIds = []) => {
-    chatRoomIds.forEach((id) => socket.join(id));
+    if (!Array.isArray(chatRoomIds)) return;
+    chatRoomIds.filter(isId).forEach((id) => socket.join(String(id)));
   });
 
   socket.on("unsubscribeRooms", (chatRoomIds = []) => {
-    chatRoomIds.forEach((id) => socket.leave(id));
+    if (!Array.isArray(chatRoomIds)) return;
+    chatRoomIds.filter(isId).forEach((id) => socket.leave(String(id)));
   });
 
-  socket.on("markAsRead", async ({ chatRoomId, userId, lastMessageId }) => {
-    try {
-      if (!chatRoomId || !userId || !lastMessageId) return;
-      await ChatRoomRead.findOneAndUpdate(
-        {
-          userId,
-          chatRoomId,
-        },
-        { lastReadMessageId: lastMessageId, lastReadAt: new Date() },
-        { upsert: true },
+  on("markAsRead", "Failed to mark as read", async ({ chatRoomId, userId, lastMessageId }) => {
+    const readerId = socket.data.userId || userId;
+    if (!isId(chatRoomId) || !isId(readerId) || !isId(lastMessageId)) return;
+
+    await ChatRoomRead.findOneAndUpdate(
+      { userId: readerId, chatRoomId },
+      { lastReadMessageId: lastMessageId, lastReadAt: new Date() },
+      { upsert: true },
+    );
+  });
+
+  on("sendMessage", "Failed to send message", async ({ chatRoomId, user, message }) => {
+    if (!isId(chatRoomId)) throw new Error("Invalid chatRoomId");
+    const text = String(message ?? "").trim();
+    if (!text) throw new Error("Empty message");
+    if (text.length > MAX_TEXT_LENGTH) throw new Error("Message too long");
+
+    await publish(
+      chatRoomId,
+      { user: resolveUser(socket, user), message: text, type: "text" },
+      { message: text },
+    );
+  });
+
+  on("sendImage", "Failed to send image", async ({ chatRoomId, user, imageBuffer, imageName }) => {
+    if (!isId(chatRoomId)) throw new Error("Invalid chatRoomId");
+    const name = safeName(imageName);
+    const result = await uploadToCloudinary(toBuffer(imageBuffer), "image", "chat_media", {
+      public_id: `${Date.now()}_${name}`,
+    });
+    await publish(
+      chatRoomId,
+      { user: resolveUser(socket, user), imageUrl: result.secure_url, type: "image" },
+      { imageUrl: result.secure_url },
+    );
+  });
+
+  on(
+    "sendVoice",
+    "Failed to send voice message",
+    async ({ chatRoomId, user, audioBuffer, audioName }) => {
+      if (!isId(chatRoomId)) throw new Error("Invalid chatRoomId");
+      const name = safeName(audioName);
+      const result = await uploadToCloudinary(toBuffer(audioBuffer), "video", "chat_media", {
+        public_id: `${Date.now()}_${name}`, // Cloudinary stores audio under resource_type "video"
+      });
+      await publish(
+        chatRoomId,
+        { user: resolveUser(socket, user), audioUrl: result.secure_url, type: "audio" },
+        { audioUrl: result.secure_url },
       );
-    } catch (error) {
-      console.error("Error marking as read:", error);
-    }
-  });
+    },
+  );
 
-  socket.on("sendMessage", async (data) => {
-    try {
-      const { chatRoomId, user, message } = data;
-      // Create new text message in database
-      const newMessage = new Message({
-        chatRoomId,
-        user,
-        message,
-        type: "text",
-      });
-      await newMessage.save();
-      await newMessage.populate("user");
-      console.log("Message saved:", newMessage);
-
-      // Broadcast message to all in the sub-community
-      io.to(chatRoomId).emit("receiveMessage", {
-        _id: newMessage._id,
-        user: newMessage.user,
-        message,
-        type: "text",
-        timestamp: newMessage.createdAt,
-      });
-    } catch (error) {
-      console.error("Error sending message:", error);
-      socket.emit("error", "Failed to send message");
-    }
-  });
-
-  socket.on("sendImage", async (data) => {
-    try {
-      const { chatRoomId, user, imageBuffer, imageName } = data;
-
-      // Upload image to Cloudinary
-      const buffer = Buffer.from(imageBuffer);
-      const file = formatChatImage(buffer, imageName);
-      const result = await cloudinary.uploader.upload(file, {
-        public_id: `${Date.now()}_${imageName}`,
-      });
-
-      // Save message with image URL to database
-      const newMessage = new Message({
-        chatRoomId,
-        user,
-        imageUrl: result.secure_url,
-        type: "image",
-      });
-      await newMessage.save();
-      await newMessage.populate("user");
-      console.log(result.secure_url);
-
-      // Broadcast image message
-      io.to(chatRoomId).emit("receiveMessage", {
-        _id: newMessage._id,
-        user: newMessage.user,
-        imageUrl: result.secure_url,
-        type: "image",
-        timestamp: newMessage.createdAt,
-      });
-    } catch (error) {
-      console.error("Error sending image:", error);
-      socket.emit("error", "Failed to send image");
-    }
-  });
-
-  socket.on("sendVoice", async (data) => {
-    console.log("Received voice data:", data); // Check data received
-
-    try {
-      const { chatRoomId, user, audioBuffer, audioName } = data;
-      const buffer = new Buffer.from(audioBuffer);
-      const file = formatChatImage(buffer, audioName);
-
-      const result = await cloudinary.uploader.upload(file, {
-        resource_type: "video", // Needed for audio files too
-        public_id: `${Date.now()}_${audioName}`,
-      });
-
-      const newMessage = new Message({
-        chatRoomId,
-        user,
-        audioUrl: result.secure_url,
-        type: "audio",
-      });
-
-      await newMessage.save();
-      await newMessage.populate("user");
-
-      io.to(chatRoomId).emit("receiveMessage", {
-        _id: newMessage._id,
-        user: newMessage.user,
-        audioUrl: result.secure_url,
-        type: "audio",
-        timestamp: newMessage.createdAt,
-      });
-      console.log("Message broadcasted successfully.");
-    } catch (error) {
-      console.error("Error sending voice:", error);
-      socket.emit("error", "Failed to send voice message");
-    }
-  });
-
-  socket.on("sendFile", async (data) => {
-    try {
-      const { chatRoomId, user, fileBuffer, fileName, mimeType } = data;
-
-      const buffer = Buffer.from(fileBuffer);
-      const file = formatChatImage(buffer, fileName); // reuse your helper or rename if needed
-
-      const result = await cloudinary.uploader.upload(file, {
-        resource_type: "raw", // very important for files!
-        public_id: `${Date.now()}_${fileName}`,
-        access_mode: "public",
-      });
-
-      const newMessage = new Message({
-        chatRoomId,
-        user,
-        fileUrl: result.secure_url,
-        fileName,
-        type: "file",
-      });
-
-      await newMessage.save();
-      await newMessage.populate("user");
-      io.to(chatRoomId).emit("receiveMessage", {
-        _id: newMessage._id,
-        user: newMessage.user,
-        fileUrl: result.secure_url,
-        fileName,
-        type: "file",
-        timestamp: newMessage.createdAt,
-      });
-    } catch (error) {
-      console.error("Error uploading file:", error);
-      socket.emit("error", "Failed to upload file");
-    }
+  on("sendFile", "Failed to upload file", async ({ chatRoomId, user, fileBuffer, fileName }) => {
+    if (!isId(chatRoomId)) throw new Error("Invalid chatRoomId");
+    const name = safeName(fileName);
+    const result = await uploadToCloudinary(toBuffer(fileBuffer), "raw", "chat_media", {
+      public_id: `${Date.now()}_${name}`,
+      access_mode: "public",
+    });
+    await publish(
+      chatRoomId,
+      { user: resolveUser(socket, user), fileUrl: result.secure_url, fileName: name, type: "file" },
+      { fileUrl: result.secure_url, fileName: name },
+    );
   });
 
   socket.on("disconnect", () => {
@@ -242,28 +208,3 @@ io.on("connection", (socket) => {
 });
 
 export { app, io, server };
-
-// app.post("/api/upload", upload.single("file"), async (req, res) => {
-//   try {
-//     if (!req.file) {
-//       return res.status(400).json({ error: "No file uploaded" });
-//     }
-
-//     const resourceType = req.file.mimetype.startsWith("image/")
-//       ? "image"
-//       : req.file.mimetype.startsWith("audio/")
-//       ? "video"
-//       : "auto";
-
-//     const result = await uploadToCloudinary(req.file.buffer, resourceType);
-
-//     res.json({
-//       url: result.secure_url,
-//       resourceType,
-//       duration: req.body.duration, // For voice messages
-//     });
-//   } catch (error) {
-//     console.error("Upload error:", error);
-//     res.status(500).json({ error: "Failed to upload file" });
-//   }
-// });

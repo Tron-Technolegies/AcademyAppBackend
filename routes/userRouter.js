@@ -1,4 +1,5 @@
 import { Router } from "express";
+import { isAdmin } from "../middleware/authenticationMiddleware.js";
 
 import {
   addToHistory,
@@ -40,6 +41,6 @@ router.patch("/updatePassword", validateUpdatePasswordInput, updatePassword);
 router.get("/getAllSavedVideo", getAllSavedVideo);
 router.get("/getAllHistory", getAllHistory);
 router.patch("/subscription", validateManagePlanInput, managePlan);
-router.get("/getAllUser", getAllUser);
+router.get("/getAllUser", isAdmin, getAllUser);
 router.delete("/deleteUser", deleteUser);
 export default router;

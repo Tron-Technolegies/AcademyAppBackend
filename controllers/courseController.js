@@ -69,12 +69,15 @@ export const getCourseByCategory = async (req, res) => {
 
 export const updateEnrollCourse = async (req, res) => {
   const user = await User.findById(req.user.userId);
-  if (!user) throw NotFoundError("user not found");
-  const newCourse = {
-    course: req.body.id,
-    progress: 0,
-  };
-  user.enrolledCourses.push(newCourse);
+  if (!user) throw new NotFoundError("user not found");
+
+  const course = await Course.findById(req.body.id);
+  if (!course) throw new NotFoundError("course not found");
+
+  const alreadyEnrolled = user.enrolledCourses.some((ec) => ec.course?.toString() === req.body.id);
+  if (alreadyEnrolled) throw new BadRequestError("already enrolled in this course");
+
+  user.enrolledCourses.push({ course: req.body.id, progress: 0 });
   await user.save();
   res.status(200).json({ message: "successfully enrolled" });
 };
@@ -93,11 +96,11 @@ export const makeCourseProgress = async (req, res) => {
   const video = await Video.findById(req.body.videoId);
   if (!video) throw new NotFoundError("No video found");
   const enrolled = user.enrolledCourses.find(
-    (item) => item.course.toString() === video.relatedCourse.toString()
+    (item) => item.course.toString() === video.relatedCourse.toString(),
   );
   if (!enrolled) throw new BadRequestError("user not enrolled in this course");
   const alreadyWatched = enrolled.watchedVideos.some(
-    (item) => item.toString() === req.body.videoId
+    (item) => item.toString() === req.body.videoId,
   );
   if (!alreadyWatched) {
     enrolled.watchedVideos.push(req.body.videoId);
@@ -105,10 +108,9 @@ export const makeCourseProgress = async (req, res) => {
       relatedCourse: video.relatedCourse.toString(),
     });
     const watchedCount = enrolled.watchedVideos.length;
-    enrolled.progress = Math.round((watchedCount / totalVideos) * 100);
+    enrolled.progress =
+      totalVideos > 0 ? Math.min(Math.round((watchedCount / totalVideos) * 100), 100) : 0;
   }
   await user.save();
-  res
-    .status(200)
-    .json({ msg: "Progress updated", progress: enrolled.progress });
+  res.status(200).json({ msg: "Progress updated", progress: enrolled.progress });
 };

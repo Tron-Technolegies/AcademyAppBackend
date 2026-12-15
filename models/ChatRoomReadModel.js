@@ -15,10 +15,7 @@ const ChatRoomReadSchema = new Schema(
       type: mongoose.Schema.Types.ObjectId,
       ref: "Message",
     },
-    lastReadAt: {
-      type: Date,
-      default: Date.now(),
-    },
+    lastReadAt: { type: Date, default: Date.now },
   },
   { timestamps: true },
 );

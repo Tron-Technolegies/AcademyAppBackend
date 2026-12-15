@@ -1,6 +1,7 @@
 import { NotFoundError } from "../errors/customErrors.js";
 import Video from "../models/VideoModel.js";
 import Module from "../models/ModuleModel.js";
+import { BadRequestError, NotFoundError } from "../errors/customErrors.js";
 import {
   getYouTubeVideoId,
   getYouTubeVideoDuration,
@@ -8,31 +9,35 @@ import {
 } from "../utils/youtubeFunc.js";
 import User from "../models/UserModel.js";
 
+const resolveDuration = async (videoURL) => {
+  const videoId = getYouTubeVideoId(videoURL);
+  if (!videoId) throw new BadRequestError("Invalid YouTube URL");
+
+  let isoDuration;
+  try {
+    isoDuration = await getYouTubeVideoDuration(videoId);
+  } catch (error) {
+    console.log("YouTube API error:", error.response?.data || error.message);
+    throw new BadRequestError(
+      "Could not fetch video details from YouTube. Check the URL and YOUTUBE_API_KEY",
+    );
+  }
+  const duration = parseISODuration(isoDuration);
+  if (!duration) throw new BadRequestError("YouTube video not found or is private");
+  return duration;
+};
+
 export const addVideo = async (req, res) => {
   const { videoName, videoURL, relatedModule, relatedCourse } = req.body;
 
-  // Extract the video ID from the YouTube URL
-  const videoId = getYouTubeVideoId(videoURL);
-  if (!videoId) {
-    return res.status(400).json({ message: "Invalid YouTube URL" });
-  }
+  const module = await Module.findById(relatedModule); // check the module FIRST
+  if (!module) throw new NotFoundError("modules not found");
 
-  // Fetch the duration of the video from the YouTube API
-  const isoDuration = await getYouTubeVideoDuration(videoId);
-  const duration = parseISODuration(isoDuration); // Convert ISO duration to readable format
+  const duration = await resolveDuration(videoURL);
 
-  const newVideo = new Video({
-    videoName: videoName,
-    videoURL: videoURL,
-    duration: duration,
-    relatedModule: relatedModule,
-    relatedCourse: relatedCourse,
-  });
-
+  const newVideo = new Video({ videoName, videoURL, duration, relatedModule, relatedCourse });
   await newVideo.save();
 
-  const module = await Module.findById(relatedModule);
-  if (!module) throw new NotFoundError("modules not found");
   module.AllVideos.push(newVideo._id);
   await module.save();
 
@@ -52,21 +57,32 @@ export const getAllVideo = async (req, res) => {
     .populate("relatedModule", "moduleName")
     .populate("relatedCourse", "courseName");
 
-  if (!videos || videos.length === 0)
-    throw new NotFoundError("videos not found");
+  if (!videos || videos.length === 0) throw new NotFoundError("videos not found");
 
   res.status(200).json(videos);
 };
 
 export const updateVideos = async (req, res) => {
-  const { videoName, videoURL, relatedModule, relatedCourse, duration } =
-    req.body;
+  const { videoName, videoURL, relatedModule, relatedCourse } = req.body;
   const { id } = req.params;
   const video = await Video.findById(id);
   if (!video) throw new NotFoundError("videos not found");
+
+  if (videoURL !== video.videoURL) {
+    video.duration = await resolveDuration(videoURL);
+  }
+
+  const oldModuleId = video.relatedModule?.toString();
+  if (oldModuleId !== String(relatedModule)) {
+    const newModule = await Module.findById(relatedModule);
+    if (!newModule) throw new NotFoundError("modules not found");
+    if (oldModuleId)
+      await Module.updateOne({ _id: oldModuleId }, { $pull: { AllVideos: video._id } });
+    await Module.updateOne({ _id: relatedModule }, { $addToSet: { AllVideos: video._id } });
+  }
+
   video.videoName = videoName;
   video.videoURL = videoURL;
-  video.duration = duration;
   video.relatedModule = relatedModule;
   video.relatedCourse = relatedCourse;
   await video.save();
@@ -97,11 +113,9 @@ export const deleteVideo = async (req, res) => {
   const module = await Module.findById(video.relatedModule);
   if (!module) throw new NotFoundError("No Module found");
   const allVideos = module.AllVideos;
-  const newVideos = allVideos.filter(
-    (videoId) => videoId.toString() !== id.toString()
-  );
+  const newVideos = allVideos.filter((videoId) => videoId.toString() !== id.toString());
   module.AllVideos = newVideos;
-  await module.save();
+  await Module.updateOne({ _id: video.relatedModule }, { $pull: { AllVideos: video._id } });
   await Video.findByIdAndDelete(id);
   res.status(200).json({ msg: "Video has successfully deleted" });
 };
@@ -123,7 +137,9 @@ export const getVideoByModule = async (req, res) => {
 
 export const addCommentToVideo = async (req, res) => {
   const { id } = req.params;
-  const { text } = req.body;
+  const text = String(req.body.text ?? "").trim();
+  if (!text) throw new BadRequestError("comment text is required");
+  if (text.length > 1000) throw new BadRequestError("comment is too long (max 1000 characters)");
   const { userId } = req.user; // Get userId from the JWT token
 
   // Check if user exists

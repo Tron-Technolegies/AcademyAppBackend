@@ -1,9 +1,9 @@
 import "express-async-errors";
-import * as dotenv from "dotenv";
-dotenv.config();
+// FIX: `dotenv.config()` used to run AFTER all imports were evaluated, so modules that read
+// process.env at import time (stripe.js, Google client...) only worked by accident. This loads .env first.
+import "dotenv/config";
 import mongoose from "mongoose";
 import express from "express";
-import bodyParser from "body-parser";
 import cookieParser from "cookie-parser";
 import path, { dirname } from "path";
 import { fileURLToPath } from "url";
@@ -33,6 +33,15 @@ import errorHandlerMiddleware from "./middleware/errorHandlerMiddleware.js";
 import { authenticateUser } from "./middleware/authenticationMiddleware.js";
 import { app, server } from "./socket/socket.js";
 import { stripeWebHook } from "./controllers/paymentController.js";
+import allowedOrigins from "./config/allowedOrigins.js";
+
+// Fail fast if something critical is missing (instead of crashing later at runtime)
+const requiredEnv = ["MONGODB_URI", "JWT_SECRET"];
+const missingEnv = requiredEnv.filter((key) => !process.env[key]);
+if (missingEnv.length) {
+  console.error(`Missing required environment variables: ${missingEnv.join(", ")}`);
+  process.exit(1);
+}
 
 cloudinary.config({
   cloud_name: process.env.CLOUDINARY_CLOUDNAME,
@@ -42,50 +51,37 @@ cloudinary.config({
 
 const _dirname = dirname(fileURLToPath(import.meta.url));
 
-const allowedOrigins = [
-  "http://localhost:5173",
-  "http://localhost:5174",
-  "https://api.tronacademy.in",
-  "https://admin.tronacademy.in",
-  "https://webapp.tronacademy.in",
-  "https://com.org.tron_academy",
-  "app://com.org.tron_academy",
-];
+// We run behind Nginx / Cloudflare, so trust the first proxy (correct req.ip for rate-limit + logs)
+app.set("trust proxy", 1);
+app.set("view engine", "ejs");
+app.set("views", path.resolve(_dirname, "./views"));
 
-app.use(
-  cors({
-    credentials: true,
-    origin: function (origin, callback) {
-      if (!origin) return callback(null, true);
-      if (allowedOrigins.indexOf(origin) !== -1) {
-        callback(null, true);
-      } else {
-        callback(new Error("Not allowed by CORS"));
-      }
-    },
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"], // Ensure all necessary methods are allowed
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
-  }),
-);
+const corsOptions = {
+  credentials: true,
+  origin(origin, callback) {
+    // no Origin header = mobile app / curl / server-to-server
+    if (!origin || allowedOrigins.includes(origin)) return callback(null, true);
+    return callback(new Error("Not allowed by CORS"));
+  },
+  methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+  allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
+};
+
+app.use(cors(corsOptions));
+
+// Stripe needs the RAW body, so this MUST stay above the JSON parser.
 app.post("/api/v1/payments/webhook", express.raw({ type: "application/json" }), stripeWebHook);
-app.use(bodyParser.json({ limit: "1mb" }));
-app.use(bodyParser.urlencoded({ extended: true }));
-app.use(express.json());
+
+app.use(express.json({ limit: "1mb" }));
+app.use(express.urlencoded({ extended: true }));
 app.use(cookieParser());
 app.use(express.static(path.resolve(_dirname, "./public")));
 app.use(morgan("tiny"));
 
-app.options(
-  "*",
-  cors({
-    origin: allowedOrigins,
-    credentials: true,
-    methods: ["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
-    allowedHeaders: ["Content-Type", "Authorization", "X-Requested-With"],
-  }),
-);
+app.options("*", cors(corsOptions));
+
 app.get("/", (req, res) => {
-  res.sendFile("index.html");
+  res.sendFile(path.resolve(_dirname, "./public/index.html"));
 });
 
 //routes:
@@ -107,12 +103,14 @@ app.use("/api/v1/admin", authenticateUser, adminRouter);
 app.use("/api/v1/quiz", authenticateUser, quizRouter);
 
 app.use("*", (req, res) => {
-  res.status(404).json({ message: "not found" }); //this error will trigger when the request route do not match any of the above routes
+  res.status(404).json({ message: "not found" }); //triggers when no route matches
 });
 
 app.use(errorHandlerMiddleware); //all errors other than 404
 
-const port = 3000 || process.env.port;
+// FIX: was `3000 || process.env.port` -> always 3000
+const port = Number(process.env.PORT || process.env.port) || 3000;
+
 try {
   await mongoose.connect(process.env.MONGODB_URI);
   console.log("database successfully connected");

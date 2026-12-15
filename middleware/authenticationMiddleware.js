@@ -1,64 +1,59 @@
-import { createClient } from "redis";
-import {
-  UnauthenticatedError,
-  UnauthorizedError,
-} from "../errors/customErrors.js";
+import { UnauthenticatedError, UnauthorizedError } from "../errors/customErrors.js";
 import { verifyJWT } from "../utils/jwtUtils.js";
 import User from "../models/UserModel.js";
 
-export const redisClient = createClient();
+// NOTE: the unused Redis client was removed (it was never connected or used).
 
 export const authenticateUser = async (req, res, next) => {
-  //middleware for decoding the token, middleware for checking if the user has valid token or not
-
-  const token = req.headers.authorization?.split(" ")[1] || req.cookies.token; //for flutter
-  // changed this route
-  // const { token } = req.cookies; //for web-apps
+  const token = req.headers.authorization?.split(" ")[1] || req.cookies?.token;
   if (!token) throw new UnauthenticatedError("unable to access");
 
+  let decoded;
   try {
-    const decoded = verifyJWT(token);
-
-    const { userId, role } = decoded;
-    const user = await User.findById(userId);
-    if (user.subscriptionType === "subscriber") {
-      const today = new Date();
-      if (user.subscriptionEndDate < today) {
-        user.subscriptionType = "free-user";
-        await user.save();
-      }
-    }
-    if (user.subscriptionType === "free-trial") {
-      const today = new Date();
-      if (user.freeTrialEnd < today) {
-        user.subscriptionType = "free-user";
-        await user.save();
-      }
-    }
-    req.user = {
-      userId: userId,
-      role: role,
-      subscriptionType: user?.subscriptionType || "free-user",
-    };
-    next();
+    decoded = verifyJWT(token);
   } catch (error) {
-    console.log(error);
     throw new UnauthenticatedError("Invalid Authorization");
   }
+
+  const user = await User.findById(decoded.userId).catch(() => null);
+  // user deleted (or the "logout" token) => not authenticated
+  if (!user) throw new UnauthenticatedError("Invalid Authorization");
+
+  const now = new Date();
+
+  // Auto-downgrade expired subscriptions / trials.
+  // A "subscriber" without an end date is treated as expired (the old code never expired it).
+  if (user.subscriptionType === "subscriber") {
+    if (!user.subscriptionEndDate || user.subscriptionEndDate < now) {
+      user.subscriptionType = "free-user";
+      await user.save();
+    }
+  } else if (user.subscriptionType === "free-trial") {
+    if (!user.freeTrialEnd || user.freeTrialEnd < now) {
+      user.subscriptionType = "free-user";
+      await user.save();
+    }
+  }
+
+  req.user = {
+    userId: user._id.toString(),
+    role: user.role, // role from DB, not from the (possibly stale) token
+    subscriptionType: user.subscriptionType || "free-user",
+  };
+  next();
 };
 
-export const isAdmin = async (req, res, next) => {
-  if (req.user.role === "admin") {
-    next();
-  } else {
-    throw new UnauthorizedError("Access Denied");
-  }
+export const isAdmin = (req, res, next) => {
+  if (req.user?.role === "admin") return next();
+  throw new UnauthorizedError("Access Denied");
 };
 
-export const isPaidSubscriber = async (req, res, next) => {
-  if (req.user.subscriptionType === "subscriber") {
-    next();
-  } else {
-    throw new UnauthorizedError("Access Denied");
-  }
+export const isInstructorOrAdmin = (req, res, next) => {
+  if (req.user?.role === "admin" || req.user?.role === "teacher") return next();
+  throw new UnauthorizedError("Access Denied");
+};
+
+export const isPaidSubscriber = (req, res, next) => {
+  if (req.user?.subscriptionType === "subscriber") return next();
+  throw new UnauthorizedError("Access Denied");
 };

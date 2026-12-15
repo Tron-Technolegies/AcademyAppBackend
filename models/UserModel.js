@@ -1,4 +1,4 @@
-import mongoose, { model, Mongoose, Schema, Types } from "mongoose";
+import mongoose, { model, Schema } from "mongoose";
 
 const InstructorSchema = new Schema({
   instructorName: String,
@@ -53,7 +53,7 @@ const UserSchema = new Schema(
     phoneNumber: {
       type: String,
       unique: true,
-      required: true,
+      sparse: true,
     },
     password: {
       type: String,
@@ -74,7 +74,7 @@ const UserSchema = new Schema(
       type: String,
     },
 
-    otp: { type: String },
+    otp: { type: Date },
 
     faceEmbeddings: {
       type: String,
@@ -135,6 +135,8 @@ const UserSchema = new Schema(
     ],
     subscriptionType: {
       type: String,
+      enum: ["free-user", "free-trial", "subscriber"],
+      default: "free-user",
     },
     freeTrialStart: {
       type: Date,

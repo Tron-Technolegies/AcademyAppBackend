@@ -1,6 +1,4 @@
 import mongoose, { model, Schema } from "mongoose";
-import { type } from "os";
-import ChatRoom from "./ChatRoomModel.js";
 
 const MessageSchema = new Schema(
   {
@@ -36,11 +34,12 @@ const MessageSchema = new Schema(
     },
     chatRoomId: {
       type: mongoose.Types.ObjectId,
-      ref: ChatRoom,
+      ref: "ChatRoom",
     },
   },
   { timestamps: true },
 );
 
+MessageSchema.index({ chatRoomId: 1, createdAt: 1 });
 const Message = model("Message", MessageSchema);
 export default Message;

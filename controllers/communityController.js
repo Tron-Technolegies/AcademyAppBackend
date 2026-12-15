@@ -54,14 +54,14 @@ export const joinCommunity = async (req, res) => {
 
   // Check if the user is already a member
   if (community.communityMembers.includes(userId)) {
-    return res
-      .status(400)
-      .json({ message: "User already a member of this community" });
+    return res.status(400).json({ message: "User already a member of this community" });
   }
 
   // Add user to the community members
   community.communityMembers.push(userId);
   await community.save();
+  await Community.updateOne({ _id: communityId }, { $addToSet: { communityMembers: userId } });
+  await User.updateOne({ _id: userId }, { $addToSet: { community: communityId } });
 
   // Find the user
   const user = await User.findById(userId);
@@ -78,7 +78,7 @@ export const getMembersByCommunity = async (req, res) => {
   const { id } = req.params;
   const community = await Community.findById(id);
   if (!community) {
-    res.status(400).json({ message: "Community not found" });
+    return res.status(400).json({ message: "Community not found" });
   }
   res.status(200).json(community.communityMembers);
 };

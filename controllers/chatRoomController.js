@@ -4,6 +4,7 @@ import SubCommunity from "../models/SubCommunity.js";
 import Community from "../models/CommunityModel.js";
 import ChatRoomRead from "../models/ChatRoomReadModel.js";
 import Message from "../models/MessageModel.js";
+import mongoose from "mongoose";
 
 export const addChatRoom = async (req, res) => {
   const { chatRoomName, relatedCommunity, relatedSubCommunity } = req.body;
@@ -79,11 +80,14 @@ export const getChatRoomBySubCommunity = async (req, res) => {
 
 export const getUnreadCounts = async (req, res) => {
   try {
-    const { userId, chatRoomIds } = req.query;
-    if (!userId || !chatRoomIds) {
-      throw new BadRequestError("User Id and chatRoomIds are required");
-    }
-    const roomIds = chatRoomIds.split(",");
+    const userId = req.user.userId; // not from the query string any more
+    const { chatRoomIds } = req.query;
+    if (!chatRoomIds) throw new BadRequestError("chatRoomIds are required");
+
+    const roomIds = String(chatRoomIds)
+      .split(",")
+      .map((id) => id.trim())
+      .filter((id) => mongoose.isValidObjectId(id));
     const reads = await ChatRoomRead.find({
       userId,
       chatRoomId: { $in: roomIds },
@@ -105,8 +109,6 @@ export const getUnreadCounts = async (req, res) => {
     );
     res.status(200).json(counts);
   } catch (error) {
-    res
-      .status(error.statusCode || 500)
-      .json({ error: error.message || error.msg });
+    res.status(error.statusCode || 500).json({ error: error.message || error.msg });
   }
 };
